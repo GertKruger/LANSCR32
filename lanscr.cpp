@@ -14,6 +14,9 @@
 #include <ws2tcpip.h>
 #include <winhttp.h>
 #include <wincodec.h>
+#ifdef USE_LIBJPEG_TURBO
+#include <turbojpeg.h>
+#endif
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <sddl.h>
@@ -29,6 +32,7 @@
 #include <cstring>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -117,10 +121,13 @@ static HWND g_launcherLog = nullptr;
 static HWND g_editPort = nullptr;
 static HWND g_editFps = nullptr;
 static HWND g_editQuality = nullptr;
+static HWND g_comboDisplay = nullptr;
+static HWND g_comboRes = nullptr;
 static HWND g_editUrl = nullptr;
 static HWND g_btnStartServer = nullptr;
 static HWND g_btnStopServer = nullptr;
 static HWND g_chkServerMute = nullptr;
+static HWND g_chkHideCursor = nullptr;
 static HWND g_chkClientMute = nullptr;
 static HWND g_listServers = nullptr;
 static HWND g_btnDetectServers = nullptr;
@@ -308,13 +315,18 @@ struct SharedJpegFrame
 {
     std::mutex mtx;
     std::condition_variable cv;
-    std::vector<uint8_t> bytes;
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
     uint64_t seq = 0;
 };
 
 static SharedJpegFrame g_sharedFrame;
 static std::atomic<bool> g_captureThreadRunning{ false };
 static std::atomic<int> g_activeConn{ 0 };
+static std::atomic<int> g_captureDisplayIndex{ 0 }; // 0 = All Displays, 1..N = specific display
+static std::atomic<int> g_outputMaxW{ 0 };          // 0 = Native (no downsampling)
+static std::atomic<int> g_outputMaxH{ 0 };
+static std::atomic<int> g_outputScalePct{ 100 };    // 100 = Native, <100 = percentage scale
+static std::atomic<bool> g_captureCursor{ true };   // false = suppress mouse cursor overlay
 static bool SendAll(SOCKET s, const void* data, int len);
 static HWND g_chkPrivate = nullptr;
 
@@ -322,14 +334,17 @@ static void PrintUsage()
 {
     std::printf(
         "Usage:\n"
-    "  LANSCR.exe [-v|--verbose] [--mute-audio] [--no-audio] [--private|--auth user:pass] server <port> [fps] [jpegQuality0to100]\n"
+    "  LANSCR.exe [-v|--verbose] [--mute-audio] [--no-audio] [--no-cursor] [--display <0|1|2..>] [--res <native|WxH|N%%>] [--private|--auth user:pass] server <port> [fps] [jpegQuality0to100]\n"
     "  LANSCR.exe [-v|--verbose] [--mute] [--auth user:pass] client <url>\n"
-    "  LANSCR.exe [-v|--verbose] udp-server <port> [fps] [jpegQuality0to100]\n"
+    "  LANSCR.exe [-v|--verbose] [--no-cursor] [--display <0|1|2..>] [--res <native|WxH|N%%>] udp-server <port> [fps] [jpegQuality0to100]\n"
     "  LANSCR.exe [-v|--verbose] udp-client <serverIp> <port>\n"
     "  LANSCR.exe [--auth user:pass] audio-mute <urlOrPort> <0|1>\n"
     "  LANSCR.exe stop <port>\n"
-    "  LANSCR.exe detect\n\n"
+    "  LANSCR.exe detect\n"
+    "  LANSCR.exe displays\n\n"
         "Examples:\n"
+    "  LANSCR.exe --no-audio --display 1 --res 1280x720 server 8000 2 75\n"
+    "  LANSCR.exe --no-audio --display 2 --res 50%% server 8000 2 75\n"
     "  LANSCR.exe server 8000 10 80\n"
     "  LANSCR.exe --private server 8000\n"
     "  LANSCR.exe --auth lanscr:YOURPASS server 8000\n"
@@ -875,6 +890,176 @@ static int GetIntArg(char** argv, int idx, int argc, int def)
 // Screen capture (GDI) + JPEG (WIC)
 // ----------------------------
 
+struct DisplayInfo
+{
+    RECT rect{};
+    bool isPrimary = false;
+    std::wstring label;
+};
+
+static BOOL CALLBACK EnumDisplaysCallback(HMONITOR hMon, HDC, LPRECT, LPARAM lParam)
+{
+    auto* list = (std::vector<DisplayInfo>*)lParam;
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (GetMonitorInfoW(hMon, &mi))
+    {
+        DisplayInfo di;
+        di.rect = mi.rcMonitor;
+        di.isPrimary = (mi.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        list->push_back(di);
+    }
+    return TRUE;
+}
+
+static std::vector<DisplayInfo> EnumerateDisplays()
+{
+    std::vector<DisplayInfo> list;
+    (void)EnumDisplayMonitors(nullptr, nullptr, EnumDisplaysCallback, (LPARAM)&list);
+
+    // Sort deterministically: Primary monitor first, then left-to-right, then top-to-bottom.
+    std::sort(list.begin(), list.end(), [](const DisplayInfo& a, const DisplayInfo& b) {
+        if (a.isPrimary != b.isPrimary) return a.isPrimary > b.isPrimary;
+        if (a.rect.left != b.rect.left) return a.rect.left < b.rect.left;
+        return a.rect.top < b.rect.top;
+    });
+
+    for (size_t i = 0; i < list.size(); i++)
+    {
+        int w = list[i].rect.right - list[i].rect.left;
+        int h = list[i].rect.bottom - list[i].rect.top;
+        wchar_t buf[128];
+        swprintf_s(buf, L"Display %u%s (%dx%d)",
+            (unsigned)(i + 1),
+            list[i].isPrimary ? L" [Primary]" : L"",
+            w, h);
+        list[i].label = buf;
+    }
+    return list;
+}
+
+static void GetCaptureRect(int displayIndex, int& outX, int& outY, int& outW, int& outH)
+{
+    if (displayIndex > 0)
+    {
+        std::vector<DisplayInfo> displays = EnumerateDisplays();
+        size_t idx = (size_t)(displayIndex - 1);
+        if (idx < displays.size())
+        {
+            const RECT& r = displays[idx].rect;
+            outX = r.left;
+            outY = r.top;
+            outW = r.right - r.left;
+            outH = r.bottom - r.top;
+            return;
+        }
+    }
+    outX = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    outY = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    outW = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    outH = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+}
+
+struct ResolutionPreset
+{
+    const wchar_t* label;
+    int maxW;
+    int maxH;
+    int scalePct;
+};
+
+static const ResolutionPreset kResPresets[] = {
+    { L"Native (As-Is)",         0,    0,  100 },
+    { L"1920x1080 (1080p max)",  1920, 1080, 100 },
+    { L"1600x900 (900p max)",    1600, 900,  100 },
+    { L"1280x720 (720p max)",    1280, 720,  100 },
+    { L"1024x576 (576p max)",    1024, 576,  100 },
+    { L"854x480 (480p max)",     854,  480,  100 },
+    { L"75% Scale",              0,    0,   75 },
+    { L"50% Scale",              0,    0,   50 },
+};
+
+static void ApplyResolutionPresetIndex(int idx)
+{
+    const int count = (int)(sizeof(kResPresets) / sizeof(kResPresets[0]));
+    if (idx < 0 || idx >= count) idx = 0;
+    g_outputMaxW.store(kResPresets[idx].maxW);
+    g_outputMaxH.store(kResPresets[idx].maxH);
+    g_outputScalePct.store(kResPresets[idx].scalePct);
+}
+
+static bool ParseResolutionArg(const char* s)
+{
+    if (!s || !*s) return false;
+    std::string val(s);
+    for (char& c : val) c = (char)std::tolower((unsigned char)c);
+
+    if (val == "native" || val == "as-is" || val == "asis" || val == "100%" || val == "none")
+    {
+        g_outputMaxW.store(0);
+        g_outputMaxH.store(0);
+        g_outputScalePct.store(100);
+        return true;
+    }
+
+    if (!val.empty() && val.back() == '%')
+    {
+        int pct = std::atoi(val.c_str());
+        if (pct < 10 || pct > 100) return false;
+        g_outputMaxW.store(0);
+        g_outputMaxH.store(0);
+        g_outputScalePct.store(pct);
+        return true;
+    }
+
+    size_t xpos = val.find('x');
+    if (xpos != std::string::npos)
+    {
+        int w = std::atoi(val.substr(0, xpos).c_str());
+        int h = std::atoi(val.substr(xpos + 1).c_str());
+        if (w < 64 || h < 64 || w > 16384 || h > 16384) return false;
+        g_outputMaxW.store(w);
+        g_outputMaxH.store(h);
+        g_outputScalePct.store(100);
+        return true;
+    }
+    return false;
+}
+
+static void ComputeOutputSize(int srcW, int srcH, int& dstW, int& dstH)
+{
+    dstW = srcW;
+    dstH = srcH;
+    if (srcW <= 0 || srcH <= 0) return;
+
+    const int pct = g_outputScalePct.load();
+    const int maxW = g_outputMaxW.load();
+    const int maxH = g_outputMaxH.load();
+
+    if (pct > 0 && pct < 100)
+    {
+        dstW = (int)std::lround((double)srcW * (double)pct / 100.0);
+        dstH = (int)std::lround((double)srcH * (double)pct / 100.0);
+    }
+    else if (maxW > 0 && maxH > 0 && (srcW > maxW || srcH > maxH))
+    {
+        // Fit inside maxW x maxH while preserving aspect ratio (never upscale).
+        double scale = std::min((double)maxW / (double)srcW, (double)maxH / (double)srcH);
+        dstW = (int)std::lround((double)srcW * scale);
+        dstH = (int)std::lround((double)srcH * scale);
+    }
+    else
+    {
+        return; // Native as-is
+    }
+
+    if (dstW < 16) dstW = 16;
+    if (dstH < 16) dstH = 16;
+    // Keep even dimensions when downsampling for clean 4:2:0 chroma subsampling.
+    if (dstW > 16) dstW &= ~1;
+    if (dstH > 16) dstH &= ~1;
+}
+
 struct JpegFrame
 {
     std::vector<uint8_t> bytes;
@@ -882,69 +1067,222 @@ struct JpegFrame
     int height = 0;
 };
 
-static HRESULT CaptureScreenToJpeg(IWICImagingFactory* factory, int jpegQuality0to100, JpegFrame& out)
+struct ScreenCaptureContext
+{
+    HDC memDC = nullptr;
+    HBITMAP dib = nullptr;
+    HGDIOBJ oldBmp = nullptr;
+    void* bits = nullptr;
+    int width = 0;
+    int height = 0;
+    size_t byteSize = 0;
+    std::vector<uint8_t> prevBits;
+    bool hasPrev = false;
+#ifdef USE_LIBJPEG_TURBO
+    tjhandle tj = nullptr;
+#endif
+
+    ~ScreenCaptureContext()
+    {
+        Reset();
+#ifdef USE_LIBJPEG_TURBO
+        if (tj)
+        {
+            tjDestroy(tj);
+            tj = nullptr;
+        }
+#endif
+    }
+
+    void Reset()
+    {
+        if (memDC && oldBmp) SelectObject(memDC, oldBmp);
+        if (dib) DeleteObject(dib);
+        if (memDC) DeleteDC(memDC);
+        memDC = nullptr;
+        dib = nullptr;
+        oldBmp = nullptr;
+        bits = nullptr;
+        width = 0;
+        height = 0;
+        byteSize = 0;
+        prevBits.clear();
+        hasPrev = false;
+    }
+
+    void InvalidatePrev()
+    {
+        hasPrev = false;
+    }
+
+    bool EnsureSize(HDC screenDC, int w, int h)
+    {
+        if (w <= 0 || h <= 0) return false;
+        if (memDC && dib && bits && width == w && height == h) return true;
+
+        Reset();
+
+        memDC = CreateCompatibleDC(screenDC);
+        if (!memDC) return false;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = w;
+        bmi.bmiHeader.biHeight = -h; // top-down 32bpp BGRA
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        dib = CreateDIBSection(screenDC, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!dib || !bits)
+        {
+            Reset();
+            return false;
+        }
+
+        oldBmp = SelectObject(memDC, dib);
+        width = w;
+        height = h;
+        byteSize = (size_t)w * (size_t)h * 4;
+        prevBits.resize(byteSize);
+        hasPrev = false;
+        return true;
+    }
+};
+
+static HRESULT CaptureScreenToJpeg(
+    IWICImagingFactory* factory,
+    ScreenCaptureContext& ctx,
+    int jpegQuality0to100,
+    bool skipIfUnchanged,
+    bool& outChanged,
+    JpegFrame& out)
 {
     out.bytes.clear();
+    outChanged = false;
 
-    const int x = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    const int y = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    const int w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    const int h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    int srcX = 0, srcY = 0, srcW = 0, srcH = 0;
+    GetCaptureRect(g_captureDisplayIndex.load(), srcX, srcY, srcW, srcH);
+    if (srcW <= 0 || srcH <= 0) return E_FAIL;
+
+    int w = srcW, h = srcH;
+    ComputeOutputSize(srcW, srcH, w, h);
+    const bool downsampled = (w != srcW || h != srcH);
 
     HDC screenDC = GetDC(nullptr);
     if (!screenDC) return E_FAIL;
 
-    HDC memDC = CreateCompatibleDC(screenDC);
-    if (!memDC)
+    if (!ctx.EnsureSize(screenDC, w, h))
     {
         ReleaseDC(nullptr, screenDC);
         return E_FAIL;
     }
 
-    HBITMAP bmp = CreateCompatibleBitmap(screenDC, w, h);
-    if (!bmp)
+    // Use SRCCOPY only (no CAPTUREBLT) for lower Win7/Aero overhead and no cursor flicker.
+    BOOL ok = FALSE;
+    if (downsampled)
     {
-        DeleteDC(memDC);
-        ReleaseDC(nullptr, screenDC);
-        return E_FAIL;
+        SetStretchBltMode(ctx.memDC, HALFTONE);
+        SetBrushOrgEx(ctx.memDC, 0, 0, nullptr);
+        ok = StretchBlt(ctx.memDC, 0, 0, w, h, screenDC, srcX, srcY, srcW, srcH, SRCCOPY);
     }
+    else
+    {
+        ok = BitBlt(ctx.memDC, 0, 0, w, h, screenDC, srcX, srcY, SRCCOPY);
+    }
+    ReleaseDC(nullptr, screenDC);
+    if (!ok) return E_FAIL;
 
-    HGDIOBJ old = SelectObject(memDC, bmp);
-    BOOL ok = BitBlt(memDC, 0, 0, w, h, screenDC, x, y, SRCCOPY | CAPTUREBLT);
-
-    // Overlay the mouse cursor (hardware cursor isn't included in BitBlt capture).
-    if (ok)
+    // Overlay the mouse cursor if enabled and it lies on the captured display.
+    if (g_captureCursor.load())
     {
         CURSORINFO ci{};
         ci.cbSize = sizeof(ci);
         if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor)
         {
-            ICONINFO ii{};
-            if (GetIconInfo(ci.hCursor, &ii))
+            if (ci.ptScreenPos.x >= srcX && ci.ptScreenPos.x < srcX + srcW &&
+                ci.ptScreenPos.y >= srcY && ci.ptScreenPos.y < srcY + srcH)
             {
-                const int cx = (int)ci.ptScreenPos.x - x - (int)ii.xHotspot;
-                const int cy = (int)ci.ptScreenPos.y - y - (int)ii.yHotspot;
-                (void)DrawIconEx(memDC, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+                ICONINFO ii{};
+                if (GetIconInfo(ci.hCursor, &ii))
+                {
+                    int cx = (int)ci.ptScreenPos.x - srcX - (int)ii.xHotspot;
+                    int cy = (int)ci.ptScreenPos.y - srcY - (int)ii.yHotspot;
+                    int curW = 0;
+                    int curH = 0;
+                    if (downsampled)
+                    {
+                        cx = (int)std::lround((double)cx * (double)w / (double)srcW);
+                        cy = (int)std::lround((double)cy * (double)h / (double)srcH);
+                        curW = std::max(8, (int)std::lround((double)GetSystemMetrics(SM_CXCURSOR) * (double)w / (double)srcW));
+                        curH = std::max(8, (int)std::lround((double)GetSystemMetrics(SM_CYCURSOR) * (double)h / (double)srcH));
+                    }
+                    (void)DrawIconEx(ctx.memDC, cx, cy, ci.hCursor, curW, curH, 0, nullptr, DI_NORMAL);
 
-                if (ii.hbmMask) DeleteObject(ii.hbmMask);
-                if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+                }
             }
         }
     }
-    SelectObject(memDC, old);
 
-    DeleteDC(memDC);
-    ReleaseDC(nullptr, screenDC);
+    GdiFlush();
 
-    if (!ok)
+    // Skip JPEG encoding completely when the screen pixels are identical.
+    if (skipIfUnchanged && ctx.hasPrev && std::memcmp(ctx.bits, ctx.prevBits.data(), ctx.byteSize) == 0)
     {
-        DeleteObject(bmp);
-        return E_FAIL;
+        out.width = w;
+        out.height = h;
+        return S_OK;
     }
 
+    std::memcpy(ctx.prevBits.data(), ctx.bits, ctx.byteSize);
+    ctx.hasPrev = true;
+    outChanged = true;
+
+#ifdef USE_LIBJPEG_TURBO
+    (void)factory;
+    if (!ctx.tj)
+    {
+        ctx.tj = tjInitCompress();
+        if (!ctx.tj) return E_FAIL;
+    }
+    unsigned char* jpegBuf = nullptr;
+    unsigned long jpegSize = 0;
+    int q = (jpegQuality0to100 < 1) ? 1 : (jpegQuality0to100 > 100 ? 100 : jpegQuality0to100);
+    int rc = tjCompress2(
+        ctx.tj,
+        (const unsigned char*)ctx.bits,
+        w,
+        w * 4,
+        h,
+        TJPF_BGRX,
+        &jpegBuf,
+        &jpegSize,
+        TJSAMP_420,
+        q,
+        TJFLAG_FASTDCT);
+    if (rc != 0 || !jpegBuf || jpegSize == 0)
+    {
+        if (jpegBuf) tjFree(jpegBuf);
+        return E_FAIL;
+    }
+    out.bytes.resize((size_t)jpegSize);
+    std::memcpy(out.bytes.data(), jpegBuf, (size_t)jpegSize);
+    tjFree(jpegBuf);
+    out.width = w;
+    out.height = h;
+    return S_OK;
+#else
     IWICBitmap* wicBitmap = nullptr;
-    HRESULT hr = factory->CreateBitmapFromHBITMAP(bmp, nullptr, WICBitmapIgnoreAlpha, &wicBitmap);
-    DeleteObject(bmp);
+    HRESULT hr = factory->CreateBitmapFromMemory(
+        (UINT)w,
+        (UINT)h,
+        GUID_WICPixelFormat32bppBGR,
+        (UINT)(w * 4),
+        (UINT)ctx.byteSize,
+        (BYTE*)ctx.bits,
+        &wicBitmap);
     if (FAILED(hr)) return hr;
 
     IStream* stream = nullptr;
@@ -984,9 +1322,9 @@ static HRESULT CaptureScreenToJpeg(IWICImagingFactory* factory, int jpegQuality0
         return hr;
     }
 
-    // Set JPEG encoder options.
+    // Set JPEG encoder options:
     // - ImageQuality: float [0..1]
-    // - JpegYCrCbSubsampling: BYTE enum (force 4:4:4 to avoid chroma blur)
+    // - JpegYCrCbSubsampling: 4:2:0 for much faster encoding and smaller frames on legacy CPUs
     if (props)
     {
         PROPBAG2 options[2] = {};
@@ -1002,7 +1340,7 @@ static HRESULT CaptureScreenToJpeg(IWICImagingFactory* factory, int jpegQuality0
         vars[0].fltVal = q;
 
         vars[1].vt = VT_UI1;
-        vars[1].bVal = (BYTE)WICJpegYCrCbSubsampling444;
+        vars[1].bVal = (BYTE)WICJpegYCrCbSubsampling420;
 
         (void)props->Write(2, options, vars);
         VariantClear(&vars[0]);
@@ -1080,12 +1418,14 @@ static HRESULT CaptureScreenToJpeg(IWICImagingFactory* factory, int jpegQuality0
     out.width = w;
     out.height = h;
     return S_OK;
+#endif
 }
 
 static void CaptureLoopThread(int fps, int jpegQuality0to100, HANDLE stopEvent)
 {
     HRESULT hrCo = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     IWICImagingFactory* factory = nullptr;
+#ifndef USE_LIBJPEG_TURBO
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
     if (FAILED(hr))
     {
@@ -1095,14 +1435,16 @@ static void CaptureLoopThread(int fps, int jpegQuality0to100, HANDLE stopEvent)
         g_captureThreadRunning.store(false);
         return;
     }
+#endif
 
     // Demand-driven capture:
     // - do not capture when there are no clients (reduces CPU + mouse/input disruption)
     // - cap fps to avoid overloading the machine
     if (fps <= 0) fps = 10;
     if (fps > 60) fps = 60;
-    const int delayMs = (int)(1000 / fps);
+    const uint64_t intervalMs = (uint64_t)(1000 / fps);
     uint64_t seqLocal = 0;
+    ScreenCaptureContext ctx;
 
     while (g_running.load())
     {
@@ -1115,23 +1457,34 @@ static void CaptureLoopThread(int fps, int jpegQuality0to100, HANDLE stopEvent)
         // If nobody is watching, don't waste CPU capturing/encoding.
         if (g_clientCount.load() <= 0)
         {
+            ctx.InvalidatePrev();
             Sleep(50);
             continue;
         }
 
+        const uint64_t tStart = (uint64_t)GetTickCount64();
+
         JpegFrame frame;
-        hr = CaptureScreenToJpeg(factory, jpegQuality0to100, frame);
-        if (SUCCEEDED(hr) && !frame.bytes.empty())
+        bool changed = false;
+        HRESULT hrCap = CaptureScreenToJpeg(factory, ctx, jpegQuality0to100, true, changed, frame);
+        if (SUCCEEDED(hrCap) && changed && !frame.bytes.empty())
         {
+            auto sharedBytes = std::make_shared<std::vector<uint8_t>>(std::move(frame.bytes));
             std::lock_guard<std::mutex> lock(g_sharedFrame.mtx);
-            g_sharedFrame.bytes = std::move(frame.bytes);
+            g_sharedFrame.bytes = std::move(sharedBytes);
             g_sharedFrame.seq = ++seqLocal;
             g_sharedFrame.cv.notify_all();
         }
-        Sleep(delayMs);
+
+        const uint64_t elapsed = (uint64_t)GetTickCount64() - tStart;
+        if (elapsed < intervalMs)
+        {
+            Sleep((DWORD)(intervalMs - elapsed));
+        }
     }
 
-    factory->Release();
+    ctx.Reset();
+    if (factory) factory->Release();
     if (SUCCEEDED(hrCo)) CoUninitialize();
     g_captureThreadRunning.store(false);
 }
@@ -1606,17 +1959,18 @@ static void StreamMjpegThread(SOCKET client, const std::string& clientIp, int fp
             break;
         }
 
-        std::vector<uint8_t> bytes;
+        std::shared_ptr<const std::vector<uint8_t>> bytes;
         {
             std::unique_lock<std::mutex> lock(g_sharedFrame.mtx);
-            g_sharedFrame.cv.wait_for(lock, std::chrono::milliseconds(1000), [&]() {
+            g_sharedFrame.cv.wait_for(lock, std::chrono::milliseconds(2000), [&]() {
                 return !g_running.load() || g_sharedFrame.seq != lastSeq;
             });
             if (!g_running.load()) break;
-            if (g_sharedFrame.seq == lastSeq || g_sharedFrame.bytes.empty())
+            if (!g_sharedFrame.bytes || g_sharedFrame.bytes->empty())
             {
                 continue;
             }
+            // Send new frame, or re-send cached frame every 2 s as a zero-CPU keepalive when screen is static.
             lastSeq = g_sharedFrame.seq;
             bytes = g_sharedFrame.bytes;
         }
@@ -1627,11 +1981,11 @@ static void StreamMjpegThread(SOCKET client, const std::string& clientIp, int fp
             "Content-Type: image/jpeg\r\n"
             "Content-Length: %zu\r\n"
             "\r\n",
-            bytes.size());
+            bytes->size());
 
         // If a client can't keep up, drop it rather than accumulating seconds of latency.
         if (!SendAllWithTimeout(client, meta, (int)std::strlen(meta), 500, stopEvent)) break;
-        if (!SendAllWithTimeout(client, bytes.data(), (int)bytes.size(), 500, stopEvent)) break;
+        if (!SendAllWithTimeout(client, bytes->data(), (int)bytes->size(), 500, stopEvent)) break;
         if (!SendAllWithTimeout(client, "\r\n", 2, 500, stopEvent)) break;
     }
     closesocket(client);
@@ -1795,6 +2149,16 @@ static int RunServer(uint16_t port, int fps, int jpegQuality0to100)
     // Improve Sleep() timing precision for lower jitter.
     timeBeginPeriod(1);
 
+    {
+        int sx = 0, sy = 0, sw = 0, sh = 0, dw = 0, dh = 0;
+        int dispIdx = g_captureDisplayIndex.load();
+        GetCaptureRect(dispIdx, sx, sy, sw, sh);
+        ComputeOutputSize(sw, sh, dw, dh);
+        LogInfo("Capture target: %s (%dx%d -> %dx%d, cursor=%s)\n",
+            dispIdx > 0 ? ("Display " + std::to_string(dispIdx)).c_str() : "All Displays",
+            sw, sh, dw, dh,
+            g_captureCursor.load() ? "ON" : "OFF");
+    }
     LogInfo("LAN MJPEG server running on http://0.0.0.0:%u/\n", (unsigned)port);
     LogInfo("Press Ctrl+C to stop.\n");
 
@@ -2767,6 +3131,7 @@ static int RunUdpServer(uint16_t port, int fps, int jpegQuality0to100)
 
     LogInfo("UDP server on 0.0.0.0:%u (run udp-client to subscribe)\n", (unsigned)port);
 
+    ScreenCaptureContext udpCtx;
     uint32_t frameId = 0;
     while (g_running.load())
     {
@@ -2787,7 +3152,8 @@ static int RunUdpServer(uint16_t port, int fps, int jpegQuality0to100)
         }
 
         JpegFrame jf;
-        hr = CaptureScreenToJpeg(factory, jpegQuality0to100, jf);
+        bool udpChanged = false;
+        hr = CaptureScreenToJpeg(factory, udpCtx, jpegQuality0to100, false, udpChanged, jf);
         if (FAILED(hr) || jf.bytes.empty())
         {
             Sleep(10);
@@ -3063,6 +3429,39 @@ static int RunCli(int argc, char** argv)
             g_serverAudioEnabled.store(false);
             continue;
         }
+        if (std::strcmp(a, "--no-cursor") == 0 || std::strcmp(a, "--hide-cursor") == 0)
+        {
+            g_captureCursor.store(false);
+            continue;
+        }
+        if (std::strcmp(a, "--display") == 0 || std::strcmp(a, "--monitor") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                PrintUsage();
+                return 1;
+            }
+            int d = std::atoi(argv[i + 1]);
+            if (d < 0) d = 0;
+            g_captureDisplayIndex.store(d);
+            i++;
+            continue;
+        }
+        if (std::strcmp(a, "--res") == 0 || std::strcmp(a, "--resolution") == 0)
+        {
+            if (i + 1 >= argc)
+            {
+                PrintUsage();
+                return 1;
+            }
+            if (!ParseResolutionArg(argv[i + 1]))
+            {
+                LogError("Bad --res value. Use native, WxH (e.g. 1280x720), or N%% (e.g. 50%%).\n");
+                return 1;
+            }
+            i++;
+            continue;
+        }
         if (std::strcmp(a, "--private") == 0)
         {
             g_serverPrivateRequested = true;
@@ -3288,6 +3687,25 @@ static int RunCli(int argc, char** argv)
         if (found == 0) std::printf("No running servers detected.\n");
         return 0;
     }
+    else if (mode == "displays")
+    {
+        (void)SetProcessDPIAware();
+        int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        int vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        int vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+        std::printf("0: All Displays (Virtual Desktop) - %dx%d at (%d,%d)\n", vw, vh, vx, vy);
+        std::vector<DisplayInfo> displays = EnumerateDisplays();
+        for (size_t idx = 0; idx < displays.size(); idx++)
+        {
+            const RECT& r = displays[idx].rect;
+            std::printf("%u: %s at (%ld,%ld)\n",
+                (unsigned)(idx + 1),
+                WideToUtf8(displays[idx].label).c_str(),
+                r.left, r.top);
+        }
+        return 0;
+    }
 
     PrintUsage();
     return 1;
@@ -3299,6 +3717,8 @@ enum
     IDC_FPS = 1002,
     IDC_QUALITY = 1003,
     IDC_URL = 1004,
+    IDC_DISPLAY = 1005,
+    IDC_RES = 1006,
 
     IDC_START_SERVER = 1101,
     IDC_STOP_SERVER = 1102,
@@ -3310,6 +3730,7 @@ enum
     IDC_CLIENT_MUTE = 1111,
 
     IDC_PRIVATE = 1112,
+    IDC_HIDE_CURSOR = 1113,
 
     IDC_LINK_SITE = 1201,
     IDC_LINK_PORTFOLIO = 1202,
@@ -3355,6 +3776,70 @@ static std::wstring GetSelfExePath()
     DWORD n = GetModuleFileNameW(nullptr, path, MAX_PATH);
     if (n == 0 || n >= MAX_PATH) return L"";
     return std::wstring(path);
+}
+
+static std::wstring BuildEquivalentServerCliW(int port, int fps, int quality)
+{
+    std::wstring exe = GetSelfExePath();
+    if (!exe.empty())
+    {
+        size_t slash = exe.find_last_of(L"\\/");
+        if (slash != std::wstring::npos && slash + 1 < exe.size())
+        {
+            exe = exe.substr(slash + 1);
+        }
+    }
+    if (exe.empty()) exe = L"LANSCR.exe";
+
+    std::wstring cmd = (exe.find(L' ') != std::wstring::npos) ? (L"\"" + exe + L"\"") : exe;
+
+    if (!g_serverAudioEnabled.load())
+    {
+        cmd += L" --no-audio";
+    }
+    else if (g_serverAudioMuted.load())
+    {
+        cmd += L" --mute-audio";
+    }
+
+    if (!g_captureCursor.load())
+    {
+        cmd += L" --no-cursor";
+    }
+
+    const int disp = g_captureDisplayIndex.load();
+    if (disp > 0)
+    {
+        cmd += L" --display " + std::to_wstring(disp);
+    }
+
+    const int pct = g_outputScalePct.load();
+    const int maxW = g_outputMaxW.load();
+    const int maxH = g_outputMaxH.load();
+    if (pct > 0 && pct < 100)
+    {
+        cmd += L" --res " + std::to_wstring(pct) + L"%";
+    }
+    else if (maxW > 0 && maxH > 0)
+    {
+        cmd += L" --res " + std::to_wstring(maxW) + L"x" + std::to_wstring(maxH);
+    }
+
+    if (g_httpAuthEnabled && !g_httpAuthUser.empty() && !g_httpAuthPass.empty())
+    {
+        std::wstring up = Utf8ToWide(g_httpAuthUser + ":" + g_httpAuthPass);
+        if (up.find(L' ') != std::wstring::npos)
+        {
+            cmd += L" --auth \"" + up + L"\"";
+        }
+        else
+        {
+            cmd += L" --auth " + up;
+        }
+    }
+
+    cmd += L" server " + std::to_wstring(port) + L" " + std::to_wstring(fps) + L" " + std::to_wstring(quality);
+    return cmd;
 }
 
 static bool LaunchSelfProcess(const std::wstring& args)
@@ -3726,55 +4211,90 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         CreateWindowW(L"STATIC", L"Quality (1-100):", WS_CHILD | WS_VISIBLE, 310, 34, 110, 18, hwnd, nullptr, nullptr, nullptr);
         g_editQuality = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"92", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 420, 30, 70, 22, hwnd, (HMENU)IDC_QUALITY, nullptr, nullptr);
 
-        g_btnStartServer = CreateWindowW(L"BUTTON", L"Start Server", WS_CHILD | WS_VISIBLE, 12, 62, 120, 28, hwnd, (HMENU)IDC_START_SERVER, nullptr, nullptr);
-        g_btnStopServer = CreateWindowW(L"BUTTON", L"Stop", WS_CHILD | WS_VISIBLE, 142, 62, 80, 28, hwnd, (HMENU)IDC_STOP_SERVER, nullptr, nullptr);
-        HWND btnOpenBrowser = CreateWindowW(L"BUTTON", L"Open Browser", WS_CHILD | WS_VISIBLE, 232, 62, 120, 28, hwnd, (HMENU)IDC_OPEN_BROWSER, nullptr, nullptr);
-        g_chkServerMute = CreateWindowW(L"BUTTON", L"Mute server audio", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 362, 66, 128, 22, hwnd, (HMENU)IDC_SERVER_MUTE, nullptr, nullptr);
-        SendMessageW(g_chkServerMute, BM_SETCHECK, g_serverAudioMuted.load() ? BST_CHECKED : BST_UNCHECKED, 0);
-    g_chkPrivate = CreateWindowW(L"BUTTON", L"Private mode (password)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 362, 88, 150, 22, hwnd, (HMENU)IDC_PRIVATE, nullptr, nullptr);
-    SendMessageW(g_chkPrivate, BM_SETCHECK, g_httpAuthEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+        CreateWindowW(L"STATIC", L"Display:", WS_CHILD | WS_VISIBLE, 12, 64, 52, 18, hwnd, nullptr, nullptr, nullptr);
+        g_comboDisplay = CreateWindowW(L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST,
+            66, 60, 204, 200, hwnd, (HMENU)IDC_DISPLAY, nullptr, nullptr);
+        {
+            SendMessageW(g_comboDisplay, CB_ADDSTRING, 0, (LPARAM)L"All Displays (Virtual)");
+            std::vector<DisplayInfo> displays = EnumerateDisplays();
+            for (const auto& d : displays)
+            {
+                SendMessageW(g_comboDisplay, CB_ADDSTRING, 0, (LPARAM)d.label.c_str());
+            }
+            int defDisp = (displays.size() > 1) ? 1 : 0; // default to Display 1 (Primary) on multi-monitor setups
+            g_captureDisplayIndex.store(defDisp);
+            SendMessageW(g_comboDisplay, CB_SETCURSEL, (WPARAM)defDisp, 0);
+        }
 
-        CreateWindowW(L"STATIC", L"Client", WS_CHILD | WS_VISIBLE, 12, 106, 80, 18, hwnd, nullptr, nullptr, nullptr);
-        CreateWindowW(L"STATIC", L"URL:", WS_CHILD | WS_VISIBLE, 12, 130, 40, 18, hwnd, nullptr, nullptr, nullptr);
-        g_editUrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"http://127.0.0.1:8000/", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 52, 126, 438, 22, hwnd, (HMENU)IDC_URL, nullptr, nullptr);
-        HWND btnOpenClient = CreateWindowW(L"BUTTON", L"Open Client Viewer", WS_CHILD | WS_VISIBLE, 12, 156, 160, 28, hwnd, (HMENU)IDC_OPEN_CLIENT, nullptr, nullptr);
-        g_chkClientMute = CreateWindowW(L"BUTTON", L"Mute client audio", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 182, 160, 140, 22, hwnd, (HMENU)IDC_CLIENT_MUTE, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"Output:", WS_CHILD | WS_VISIBLE, 278, 64, 48, 18, hwnd, nullptr, nullptr, nullptr);
+        g_comboRes = CreateWindowW(L"COMBOBOX", L"",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | WS_TABSTOP | CBS_DROPDOWNLIST,
+            328, 60, 162, 220, hwnd, (HMENU)IDC_RES, nullptr, nullptr);
+        {
+            const int resCount = (int)(sizeof(kResPresets) / sizeof(kResPresets[0]));
+            for (int r = 0; r < resCount; r++)
+            {
+                SendMessageW(g_comboRes, CB_ADDSTRING, 0, (LPARAM)kResPresets[r].label);
+            }
+            SendMessageW(g_comboRes, CB_SETCURSEL, 0, 0);
+            ApplyResolutionPresetIndex(0);
+        }
+
+        g_btnStartServer = CreateWindowW(L"BUTTON", L"Start Server", WS_CHILD | WS_VISIBLE, 12, 94, 120, 28, hwnd, (HMENU)IDC_START_SERVER, nullptr, nullptr);
+        g_btnStopServer = CreateWindowW(L"BUTTON", L"Stop", WS_CHILD | WS_VISIBLE, 142, 94, 80, 28, hwnd, (HMENU)IDC_STOP_SERVER, nullptr, nullptr);
+        HWND btnOpenBrowser = CreateWindowW(L"BUTTON", L"Open Browser", WS_CHILD | WS_VISIBLE, 232, 94, 120, 28, hwnd, (HMENU)IDC_OPEN_BROWSER, nullptr, nullptr);
+        g_chkServerMute = CreateWindowW(L"BUTTON", L"Mute server audio", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 362, 98, 128, 22, hwnd, (HMENU)IDC_SERVER_MUTE, nullptr, nullptr);
+        SendMessageW(g_chkServerMute, BM_SETCHECK, g_serverAudioMuted.load() ? BST_CHECKED : BST_UNCHECKED, 0);
+        g_chkHideCursor = CreateWindowW(L"BUTTON", L"Hide mouse cursor", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 12, 126, 150, 22, hwnd, (HMENU)IDC_HIDE_CURSOR, nullptr, nullptr);
+        SendMessageW(g_chkHideCursor, BM_SETCHECK, g_captureCursor.load() ? BST_UNCHECKED : BST_CHECKED, 0);
+        g_chkPrivate = CreateWindowW(L"BUTTON", L"Private mode (password)", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 362, 126, 150, 22, hwnd, (HMENU)IDC_PRIVATE, nullptr, nullptr);
+        SendMessageW(g_chkPrivate, BM_SETCHECK, g_httpAuthEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        CreateWindowW(L"STATIC", L"Client", WS_CHILD | WS_VISIBLE, 12, 154, 80, 18, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"URL:", WS_CHILD | WS_VISIBLE, 12, 178, 40, 18, hwnd, nullptr, nullptr, nullptr);
+        g_editUrl = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"http://127.0.0.1:8000/", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 52, 174, 438, 22, hwnd, (HMENU)IDC_URL, nullptr, nullptr);
+        HWND btnOpenClient = CreateWindowW(L"BUTTON", L"Open Client Viewer", WS_CHILD | WS_VISIBLE, 12, 204, 160, 28, hwnd, (HMENU)IDC_OPEN_CLIENT, nullptr, nullptr);
+        g_chkClientMute = CreateWindowW(L"BUTTON", L"Mute client audio", WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 182, 208, 140, 22, hwnd, (HMENU)IDC_CLIENT_MUTE, nullptr, nullptr);
         SendMessageW(g_chkClientMute, BM_SETCHECK, g_clientAudioMuted.load() ? BST_CHECKED : BST_UNCHECKED, 0);
 
         // Social links (hover-card popup)
-        CreateWindowW(L"STATIC", L"Social", WS_CHILD | WS_VISIBLE, 12, 196, 80, 18, hwnd, nullptr, nullptr, nullptr);
-        g_btnLinks = CreateWindowW(L"BUTTON", L"Open Links", WS_CHILD | WS_VISIBLE, 12, 218, 140, 30, hwnd, (HMENU)1200, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"Social", WS_CHILD | WS_VISIBLE, 12, 244, 80, 18, hwnd, nullptr, nullptr, nullptr);
+        g_btnLinks = CreateWindowW(L"BUTTON", L"Open Links", WS_CHILD | WS_VISIBLE, 12, 266, 140, 30, hwnd, (HMENU)1200, nullptr, nullptr);
 
         // Server detector
-        CreateWindowW(L"STATIC", L"Detect running servers", WS_CHILD | WS_VISIBLE, 12, 286, 180, 18, hwnd, nullptr, nullptr, nullptr);
-        g_btnDetectServers = CreateWindowW(L"BUTTON", L"Detect", WS_CHILD | WS_VISIBLE, 12, 308, 100, 26, hwnd, (HMENU)1301, nullptr, nullptr);
-        g_btnStopSelected = CreateWindowW(L"BUTTON", L"Stop Selected", WS_CHILD | WS_VISIBLE, 120, 308, 130, 26, hwnd, (HMENU)1302, nullptr, nullptr);
-        HWND btnStopAll = CreateWindowW(L"BUTTON", L"Stop All", WS_CHILD | WS_VISIBLE, 12, 338, 100, 26, hwnd, (HMENU)1304, nullptr, nullptr);
-        g_listServers = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY, 260, 286, 230, 78, hwnd, (HMENU)1303, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"Detect running servers", WS_CHILD | WS_VISIBLE, 12, 334, 180, 18, hwnd, nullptr, nullptr, nullptr);
+        g_btnDetectServers = CreateWindowW(L"BUTTON", L"Detect", WS_CHILD | WS_VISIBLE, 12, 356, 100, 26, hwnd, (HMENU)1301, nullptr, nullptr);
+        g_btnStopSelected = CreateWindowW(L"BUTTON", L"Stop Selected", WS_CHILD | WS_VISIBLE, 120, 356, 130, 26, hwnd, (HMENU)1302, nullptr, nullptr);
+        HWND btnStopAll = CreateWindowW(L"BUTTON", L"Stop All", WS_CHILD | WS_VISIBLE, 12, 386, 100, 26, hwnd, (HMENU)1304, nullptr, nullptr);
+        g_listServers = CreateWindowExW(WS_EX_CLIENTEDGE, L"LISTBOX", L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | LBS_NOTIFY, 260, 334, 230, 78, hwnd, (HMENU)1303, nullptr, nullptr);
 
-        CreateWindowW(L"STATIC", L"Log", WS_CHILD | WS_VISIBLE, 12, 372, 80, 18, hwnd, nullptr, nullptr, nullptr);
+        CreateWindowW(L"STATIC", L"Log", WS_CHILD | WS_VISIBLE, 12, 420, 80, 18, hwnd, nullptr, nullptr, nullptr);
         g_launcherLog = CreateWindowExW(
             WS_EX_CLIENTEDGE,
             L"EDIT",
             L"",
             WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL,
-            12, 392, 478, 200,
+            12, 440, 478, 200,
             hwnd,
             nullptr,
             nullptr,
             nullptr);
 
-        HWND btnExit = CreateWindowW(L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE, 400, 156, 90, 28, hwnd, (HMENU)IDC_EXIT, nullptr, nullptr);
+        HWND btnExit = CreateWindowW(L"BUTTON", L"Exit", WS_CHILD | WS_VISIBLE, 400, 204, 90, 28, hwnd, (HMENU)IDC_EXIT, nullptr, nullptr);
 
         // Apply font
         SetControlFont(g_editPort, font);
         SetControlFont(g_editFps, font);
         SetControlFont(g_editQuality, font);
+        SetControlFont(g_comboDisplay, font);
+        SetControlFont(g_comboRes, font);
         SetControlFont(g_editUrl, font);
         SetControlFont(g_btnStartServer, font);
         SetControlFont(g_btnStopServer, font);
         SetControlFont(btnOpenBrowser, font);
         SetControlFont(g_chkServerMute, font);
+        SetControlFont(g_chkHideCursor, font);
             SetControlFont(g_chkPrivate, font);
         SetControlFont(btnOpenClient, font);
         SetControlFont(g_chkClientMute, font);
@@ -3878,6 +4398,18 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             UpdateServerButtonsFromPort();
             return 0;
         }
+        if (HIWORD(wParam) == CBN_SELCHANGE && LOWORD(wParam) == IDC_DISPLAY && g_comboDisplay)
+        {
+            int sel = (int)SendMessageW(g_comboDisplay, CB_GETCURSEL, 0, 0);
+            if (sel >= 0) g_captureDisplayIndex.store(sel);
+            return 0;
+        }
+        if (HIWORD(wParam) == CBN_SELCHANGE && LOWORD(wParam) == IDC_RES && g_comboRes)
+        {
+            int sel = (int)SendMessageW(g_comboRes, CB_GETCURSEL, 0, 0);
+            if (sel >= 0) ApplyResolutionPresetIndex(sel);
+            return 0;
+        }
 
         switch (LOWORD(wParam))
         {
@@ -3909,6 +4441,14 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             {
                 GuiAppendText(g_launcherLog, L"No running server on that port; mute will apply when you start.\r\n");
             }
+            return 0;
+        }
+
+        case IDC_HIDE_CURSOR:
+        {
+            bool hide = g_chkHideCursor && (SendMessageW(g_chkHideCursor, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            g_captureCursor.store(!hide);
+            GuiAppendText(g_launcherLog, hide ? L"Mouse cursor hidden from stream.\r\n" : L"Mouse cursor visible in stream.\r\n");
             return 0;
         }
 
@@ -4041,6 +4581,21 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             {
                 g_serverAudioMuted.store(SendMessageW(g_chkServerMute, BM_GETCHECK, 0, 0) == BST_CHECKED);
             }
+            if (g_chkHideCursor)
+            {
+                bool hide = (SendMessageW(g_chkHideCursor, BM_GETCHECK, 0, 0) == BST_CHECKED);
+                g_captureCursor.store(!hide);
+            }
+            if (g_comboDisplay)
+            {
+                int sel = (int)SendMessageW(g_comboDisplay, CB_GETCURSEL, 0, 0);
+                if (sel >= 0) g_captureDisplayIndex.store(sel);
+            }
+            if (g_comboRes)
+            {
+                int sel = (int)SendMessageW(g_comboRes, CB_GETCURSEL, 0, 0);
+                if (sel >= 0) ApplyResolutionPresetIndex(sel);
+            }
 
             int port = ReadIntFromEdit(g_editPort, 8000);
             int fps = ReadIntFromEdit(g_editFps, 10);
@@ -4093,6 +4648,7 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             UpdateServerButtons(true);
 
             GuiAppendText(g_launcherLog, L"Starting server...\r\n");
+            GuiAppendText(g_launcherLog, (L"Equivalent CLI: " + BuildEquivalentServerCliW(port, fps, quality) + L"\r\n").c_str());
 
             g_serverThread = std::thread([port, fps, quality]() {
                 int rc = RunServer((uint16_t)port, fps, quality);
@@ -4215,7 +4771,7 @@ static int RunLauncherGui()
         L"LAN Screen Share (Launcher)",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT,
-        520, 650,
+        520, 698,
         nullptr, nullptr, hInst, nullptr);
 
     if (!hwnd) return 1;
