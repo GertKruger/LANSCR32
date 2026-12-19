@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <string>
@@ -176,7 +177,9 @@ static HANDLE CreateStopEventForPort(uint16_t port)
     sa.bInheritHandle = FALSE;
 
     HANDLE h = CreateEventW(&sa, TRUE, FALSE, name.c_str());
+    DWORD le = GetLastError();
     LocalFree(sd);
+    SetLastError(le);
     return h;
 }
 
@@ -311,6 +314,7 @@ struct SharedJpegFrame
 
 static SharedJpegFrame g_sharedFrame;
 static std::atomic<bool> g_captureThreadRunning{ false };
+static std::atomic<int> g_activeConn{ 0 };
 static bool SendAll(SOCKET s, const void* data, int len);
 static HWND g_chkPrivate = nullptr;
 
@@ -810,7 +814,7 @@ static bool HttpGetSimpleWinHttp(const std::wstring& url, std::string* outBody)
     path.resize(uc.dwUrlPathLength);
     const bool https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
 
-    HINTERNET hSession = WinHttpOpen(L"lanscr-ctl/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(L"lanscr-ctl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return false;
     HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
     if (!hConnect) { WinHttpCloseHandle(hSession); return false; }
@@ -1051,9 +1055,17 @@ static HRESULT CaptureScreenToJpeg(IWICImagingFactory* factory, int jpegQuality0
         return hr;
     }
 
-    SIZE_T size = GlobalSize(hg);
+    STATSTG st{};
+    hr = stream->Stat(&st, STATFLAG_NONAME);
+    if (FAILED(hr))
+    {
+        stream->Release();
+        return hr;
+    }
+    SIZE_T size = (SIZE_T)st.cbSize.QuadPart;
+    SIZE_T allocSize = GlobalSize(hg);
     void* ptr = GlobalLock(hg);
-    if (!ptr || size == 0)
+    if (!ptr || size == 0 || size > allocSize)
     {
         if (ptr) GlobalUnlock(hg);
         stream->Release();
@@ -1077,6 +1089,8 @@ static void CaptureLoopThread(int fps, int jpegQuality0to100, HANDLE stopEvent)
     HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
     if (FAILED(hr))
     {
+        LogError("WIC imaging factory init failed (0x%08X)\n", (unsigned)hr);
+        g_running.store(false);
         if (SUCCEEDED(hrCo)) CoUninitialize();
         g_captureThreadRunning.store(false);
         return;
@@ -1425,6 +1439,9 @@ static void StreamAudioThread(SOCKET client, const std::string& clientIp, HANDLE
     IAudioClient* audioClient = nullptr;
     IAudioCaptureClient* capture = nullptr;
     WAVEFORMATEX* mix = nullptr;
+    REFERENCE_TIME hnsBuffer = 10000000; // 1 second
+    int channels = 2;
+    int sampleRate = 48000;
 
     HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&enumerator));
     if (FAILED(hr)) goto cleanup;
@@ -1439,7 +1456,6 @@ static void StreamAudioThread(SOCKET client, const std::string& clientIp, HANDLE
     if (FAILED(hr) || !mix) goto cleanup;
 
     // Shared-mode loopback must use the mix format.
-    REFERENCE_TIME hnsBuffer = 10000000; // 1 second
     hr = audioClient->Initialize(
         AUDCLNT_SHAREMODE_SHARED,
         AUDCLNT_STREAMFLAGS_LOOPBACK,
@@ -1452,8 +1468,8 @@ static void StreamAudioThread(SOCKET client, const std::string& clientIp, HANDLE
     hr = audioClient->GetService(IID_PPV_ARGS(&capture));
     if (FAILED(hr)) goto cleanup;
 
-    int channels = mix->nChannels ? (int)mix->nChannels : 2;
-    int sampleRate = mix->nSamplesPerSec ? (int)mix->nSamplesPerSec : 48000;
+    channels = mix->nChannels ? (int)mix->nChannels : 2;
+    sampleRate = mix->nSamplesPerSec ? (int)mix->nSamplesPerSec : 48000;
     if (!SendWavHeaderPcm16(client, sampleRate, channels)) goto cleanup;
 
     hr = audioClient->Start();
@@ -1690,16 +1706,30 @@ static void HandleHttpClientThread(SOCKET client, const std::string& clientIp, u
         return;
     }
 
-    // Default: MJPEG stream (also supports explicit /mjpeg)
-    StreamMjpegThread(client, clientIp, fps, jpegQuality0to100, stopEvent);
+    if (path == "/mjpeg" || path == "/stream")
+    {
+        StreamMjpegThread(client, clientIp, fps, jpegQuality0to100, stopEvent);
+        return;
+    }
+
+    const std::string body = "Not Found";
+    char hdr[256];
+    std::snprintf(hdr, sizeof(hdr),
+        "HTTP/1.1 404 Not Found\r\n"
+        "Connection: close\r\n"
+        "Content-Type: text/plain; charset=utf-8\r\n"
+        "Content-Length: %zu\r\n"
+        "\r\n",
+        body.size());
+    (void)SendAll(client, hdr, (int)std::strlen(hdr));
+    (void)SendAll(client, body.data(), (int)body.size());
+    closesocket(client);
 }
 
 static int RunServer(uint16_t port, int fps, int jpegQuality0to100)
 {
+    (void)SetProcessDPIAware();
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
-
-    // Improve Sleep() timing precision for lower jitter.
-    timeBeginPeriod(1);
 
     // Reset run flag in case this process previously ran client/server.
     g_running.store(true);
@@ -1762,6 +1792,9 @@ static int RunServer(uint16_t port, int fps, int jpegQuality0to100)
         return 1;
     }
 
+    // Improve Sleep() timing precision for lower jitter.
+    timeBeginPeriod(1);
+
     LogInfo("LAN MJPEG server running on http://0.0.0.0:%u/\n", (unsigned)port);
     LogInfo("Press Ctrl+C to stop.\n");
 
@@ -1812,14 +1845,22 @@ static int RunServer(uint16_t port, int fps, int jpegQuality0to100)
         HANDLE stopEventThread = nullptr;
         (void)DuplicateHandle(GetCurrentProcess(), stopEvent, GetCurrentProcess(), &stopEventThread, SYNCHRONIZE, FALSE, 0);
 
+        g_activeConn.fetch_add(1);
         std::thread t([client, ipStr, port, fps, jpegQuality0to100, stopEventThread]() {
             HandleHttpClientThread(client, ipStr, (uint16_t)port, fps, jpegQuality0to100, stopEventThread);
             if (stopEventThread) CloseHandle(stopEventThread);
+            g_activeConn.fetch_sub(1);
         });
         t.detach();
     }
 
+    g_running.store(false);
+    g_sharedFrame.cv.notify_all();
     closesocket(listenSock);
+    for (int i = 0; i < 80 && (g_captureThreadRunning.load() || g_activeConn.load() > 0); ++i)
+    {
+        Sleep(50);
+    }
     WSACleanup();
     CloseHandle(stopEvent);
     timeEndPeriod(1);
@@ -2007,7 +2048,7 @@ static void ClientAudioThread(const std::wstring& audioUrl)
     path.resize(uc.dwUrlPathLength);
 
     const bool https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-    HINTERNET hSession = WinHttpOpen(L"lanscr-audio/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(L"lanscr-audio/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession) return;
     HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
     if (!hConnect) { WinHttpCloseHandle(hSession); return; }
@@ -2195,7 +2236,7 @@ static void ClientNetworkThread(const std::wstring& url)
 
     const bool https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
 
-    HINTERNET hSession = WinHttpOpen(L"lan-mjpeg/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    HINTERNET hSession = WinHttpOpen(L"lan-mjpeg/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
     if (!hSession)
     {
         std::fprintf(stderr, "WinHttpOpen failed\n");
@@ -2520,17 +2561,8 @@ static int RunClient(const std::wstring& url)
     g_clientVideoUrl = url;
     g_clientWantsServerMuted.store(false);
 
-    // Reduce OS DPI bitmap-scaling blur on the window.
-    if (HMODULE user32 = LoadLibraryW(L"user32.dll"))
-    {
-        using Fn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-        auto fn = (Fn)GetProcAddress(user32, "SetProcessDPIAware");
-        if (fn)
-        {
-            (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        }
-        FreeLibrary(user32);
-    }
+    // Reduce OS DPI bitmap-scaling blur on the window (Windows 7 compatible).
+    (void)SetProcessDPIAware();
 
     HINSTANCE hInst = GetModuleHandle(nullptr);
 
@@ -2951,14 +2983,8 @@ static int RunUdpClient(const std::string& serverIp, uint16_t port)
     SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
     g_running.store(true);
 
-    // Reduce OS DPI bitmap-scaling blur on the window.
-    if (HMODULE user32 = LoadLibraryW(L"user32.dll"))
-    {
-        using Fn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-        auto fn = (Fn)GetProcAddress(user32, "SetProcessDPIAware");
-        if (fn) (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        FreeLibrary(user32);
-    }
+    // Reduce OS DPI bitmap-scaling blur on the window (Windows 7 compatible).
+    (void)SetProcessDPIAware();
 
     HINSTANCE hInst = GetModuleHandle(nullptr);
 
@@ -3206,7 +3232,7 @@ static int RunCli(int argc, char** argv)
         host.resize(uc.dwHostNameLength);
         path.resize(uc.dwUrlPathLength);
         const bool https = (uc.nScheme == INTERNET_SCHEME_HTTPS);
-        HINTERNET hSession = WinHttpOpen(L"lanscr-ctl/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        HINTERNET hSession = WinHttpOpen(L"lanscr-ctl/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
         if (!hSession) return 1;
         HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), uc.nPort, 0);
         if (!hConnect) { WinHttpCloseHandle(hSession); return 1; }
@@ -4167,14 +4193,8 @@ static LRESULT CALLBACK LauncherWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 
 static int RunLauncherGui()
 {
-    // Make the UI crisp on high-DPI displays.
-    if (HMODULE user32 = LoadLibraryW(L"user32.dll"))
-    {
-        using Fn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-        auto fn = (Fn)GetProcAddress(user32, "SetProcessDPIAware");
-        if (fn) (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        FreeLibrary(user32);
-    }
+    // Make the UI crisp on high-DPI displays (Windows 7 compatible).
+    (void)SetProcessDPIAware();
 
     HINSTANCE hInst = GetModuleHandleW(nullptr);
     const wchar_t* cls = L"LanLauncher";
