@@ -2524,7 +2524,7 @@ static int RunClient(const std::wstring& url)
     if (HMODULE user32 = LoadLibraryW(L"user32.dll"))
     {
         using Fn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-        auto fn = (Fn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+        auto fn = (Fn)GetProcAddress(user32, "SetProcessDPIAware");
         if (fn)
         {
             (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -2955,7 +2955,7 @@ static int RunUdpClient(const std::string& serverIp, uint16_t port)
     if (HMODULE user32 = LoadLibraryW(L"user32.dll"))
     {
         using Fn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-        auto fn = (Fn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+        auto fn = (Fn)GetProcAddress(user32, "SetProcessDPIAware");
         if (fn) (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         FreeLibrary(user32);
     }
@@ -4171,7 +4171,7 @@ static int RunLauncherGui()
     if (HMODULE user32 = LoadLibraryW(L"user32.dll"))
     {
         using Fn = BOOL(WINAPI*)(DPI_AWARENESS_CONTEXT);
-        auto fn = (Fn)GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+        auto fn = (Fn)GetProcAddress(user32, "SetProcessDPIAware");
         if (fn) (void)fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         FreeLibrary(user32);
     }
